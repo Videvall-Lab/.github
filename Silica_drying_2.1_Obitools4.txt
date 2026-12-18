@@ -1,0 +1,328 @@
+##########################
+
+######################################################################################################
+# Silica bead drying as a suitable preservation method for animal microbiome- and diet metabarcoding #
+######################################################################################################
+
+# C. Enkvist & E. Videvall, 2026
+# Script 2, 12S diet analysis
+
+## 
+
+# Samples from multiple studies are pre-processed together but the code is the same 
+# regardless of sample nr. The chimera filtering and low-abundance variants might change
+# depending on sample size though. 
+
+# Data pre-processing
+
+# using cutadapt
+
+mkdir trimmed
+
+for r1 in *_R1_001.fastq.gz                
+do
+    base=$(basename "$r1" _R1_001.fastq.gz)
+    r2="${base}_R2_001.fastq.gz"
+	cutadapt \
+    -g ^TAGAACAGGCTCCTCTAG...GCATAGTGGGGTATCTAA \
+    -G ^TTAGATACCCCACTATGC...CTAGAGGAGCCTGTTCTA \
+    --discard-untrimmed \
+    -m 20 \
+    -q 25 \
+    --pair-filter=any \
+    -o "trimmed/${base}_R1.trim.fastq.gz" \
+    -p "trimmed/${base}_R2.trim.fastq.gz" \
+    "$r1" "$r2" \
+    > "trimmed/${base}.cutadapt.log"
+    
+done
+
+###################
+
+# Create ref. database sequence
+
+###
+
+# download taxonomy file https://zenodo.org/records/23112349 (June 2026)
+
+conda activate env env-crabs
+
+mkdir -p taxonomy
+
+# import only the small RNA subunit into CRABS
+
+crabs --import \
+  --input MIDORI2_TOTAL_NUC_GB272_srRNA_RAW.fasta \
+  --output MIDORI2_srRNA_272_crabs.txt \
+  --import-format midori \
+  --names taxonomy/names.dmp \
+  --nodes taxonomy/nodes.dmp \
+  --acc2tax taxonomy/nucl_gb.accession2taxid \
+  --ranks 'superkingdom;phylum;class;order;family;genus;species'
+
+#######
+
+# subset to chordates
+
+crabs --subset \
+  --input MIDORI2_srRNA_272_crabs.txt \
+  --output MIDORI2_272_Vertebrata.txt \
+  --include 'Chordata'
+
+# Written 233979 subsetted sequences to MIDORI2_Vertebrata.txt out of 373641 initial sequences (62.62%)
+
+##
+
+# perform in-silica PCR to extract only exact amplicon
+
+# Forward 12Sv5: TAGAACAGGCTCCTCTAG 
+# Reverse 12sv5: TTAGATACCCCACTATGC
+
+crabs --in-silico-pcr \
+  --input MIDORI2_Vertebrata.txt \
+  --output MIDORI2_Vertebrata_12S_amplicons2.txt \
+  --forward TAGAACAGGCTCCTCTAG \
+  --reverse TTAGATACCCCACTATGC \
+  --mismatch 2 \
+  --threads 4
+  
+  # Extracted 157830 amplicons from 233979 sequences (67.45%)
+
+##
+
+# filter further by length so ref. database only contains correct amplicons
+
+crabs --filter \
+  --input MIDORI2_Vertebrata_12S_amplicons.txt \
+  --output MIDORI2_Vertebrata_12S_filtered.txt \
+  --minimum-length 60 \
+  --maximum-length 150 \
+  --maximum-n 1 \
+  --environmental \
+  --rank-na 2
+  
+###
+
+## de-replicate the ref. database
+
+crabs --dereplicate \
+  --input MIDORI2_Vertebrata_12S_filtered.txt \
+  --output MIDORI2_Vertebrata_12S_dereplicated.txt \
+  --dereplication-method 'unique_species'
+
+Written 27168 unique sequences to MIDORI2_Vertebrata_12S_dereplicated.txt out of 156516 initial sequences (17.36%)
+
+###
+
+crabs --export \
+  --input MIDORI2_Vertebrata_12S_dereplicated.txt \
+  --output MIDORI2_Vertebrata_12S_taxonomy.fasta \
+  --export-format dada2-taxonomy
+  
+############
+
+# obitools
+
+mkdir -p paired
+
+for r1 in trimmed/*_R1.trim.fastq.gz
+do
+    base=$(basename "$r1" _R1.trim.fastq.gz)
+    r2="trimmed/${base}_R2.trim.fastq.gz"
+
+    echo "Pairing ${base}"
+
+    obipairing \
+        -F "$r1" \
+        -R "$r2" \
+        --out "paired/${base}.paired.fastq"
+done
+
+# filter so only the correctly matched reads are retained
+# "join" means they did not align properly, "alignment" means they did
+
+mkdir -p aligned
+
+for file in paired/*.paired.fastq
+do
+    base=$(basename "$file" .paired.fastq)
+
+    obigrep \
+        -p 'annotations.mode == "alignment"' \
+        "$file" \
+        -o "aligned/${base}.aligned.fastq"
+done
+
+####
+
+# Attach sample identity to the file
+
+mkdir sample_id
+
+for file in aligned/*.aligned.fastq
+do
+    base=$(basename "$file" .aligned.fastq)
+
+    obiannotate \
+        -S "sample=\"${base}\"" \
+        "$file" \
+        -o "sample_id/${base}.id.fastq"
+done
+
+####
+
+# collaps only sequences with 100% identity together (de-replicate)
+
+mkdir derep
+
+obiuniq \
+    -m sample \
+    sample_id/*.id.fastq \
+    --fasta-output \
+    -o derep/all_samples.uniq.fasta
+    
+# the resulting file should look like: {"count":1234,"merged_sample":{"P37467_394_S282_L001":17,...}}
+   
+####
+
+# remove sequences with ambiguous bases, this is part of quality filtering
+
+obigrep \
+    -p 'sequence =~ "^[acgtACGT]+$"' \
+    derep/all_samples.uniq.fasta \
+    -o derep/all_samples.ACGT.uniq.fasta
+    
+####
+
+# remove very rare variants with less than 10 global reads
+
+obigrep \
+    -p 'annotations.count >= 10' \
+    derep/all_samples.ACGT.uniq.fasta \
+    -o derep/all_samples.ACGT.count10.fasta
+
+####
+
+# chimera filtering
+
+mkdir -p filtered_variants
+
+obiclean \
+    --input-json-header \
+    -s sample \
+    -r 0.05 \
+    -d 1 \
+    --detect-chimera \
+    -H \
+    --fasta-output \
+    derep/all_samples.ACGT.count10.fasta \
+    -o filtered_variants/all_samples.obiclean.fasta
+
+####
+
+# extract the accession number for the species from the ref. database
+
+awk -F'\t' 'NF == 11 && $3 ~ /^[0-9]+$/ {
+    printf ">%s {\"taxid\":\"%s\"}\n%s\n", $1, $3, $11
+}' MIDORI2_Vertebrata_12S_dereplicated.txt > 12S_all_taxa_obitag.fasta
+
+# check 
+
+head -n 6 12S_all_taxa_obitag.fasta
+
+####
+
+#############
+
+# download the ncbi taxonomy database (OBS! this file is quite large)
+
+curl -fL https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/taxdump.tar.gz -o diet_obitools/ncbitaxo.tgz
+
+# run obitag
+
+mkdir -p diet_obitools/obitag
+
+obitag \
+    -t diet_obitools/ncbitaxo.tgz \
+    -R MIDORI/12S_all_taxa_obitag.fasta \
+    --input-json-header \
+    --fasta-output \
+    diet_obitools/clean_variants/all_samples.obiclean.fasta \
+    -o diet_obitools/allsamples.obitag.fasta
+    
+obicount diet_obitools/allsamples.obitag.fasta
+
+# entities,n
+# variants,1404
+# reads,27228151
+# symbols,125981
+
+##
+
+obitag \
+    -t diet_obitools/ncbitaxo.tgz \
+    -R MIDORI/12S_all_taxa_obitag.fasta \
+    --input-json-header \
+    --fasta-output \
+    diet_obitools/clean_variants/methodonly_samples.obiclean.fasta \
+    -o diet_obitools/allsamples.curated.obitag.fasta
+    
+obicount diet_obitools/allsamples.curated.obitag.fasta
+
+###
+
+# remove unnecessary tags in the file
+
+obiannotate  --delete-tag=obiclean_head \
+             --delete-tag=obiclean_headcount \
+             --delete-tag=obiclean_internalcount \
+             --delete-tag=obiclean_samplecount \
+             --delete-tag=obiclean_singletoncount \
+             diet_obitools/allsamples.obitag.fasta \
+             > diet_obitools/obitag/allsamples.minimal.fasta
+
+##
+
+# assign taxonomic labels
+
+obiannotate \
+    -t ncbitaxo.tgz \
+    --with-taxon-at-rank kingdom \
+    --with-taxon-at-rank phylum \
+    --with-taxon-at-rank class \
+    --with-taxon-at-rank order \
+    --with-taxon-at-rank family \
+    --with-taxon-at-rank genus \
+    --with-taxon-at-rank species \
+    obitag/allsamples.minimal.fasta \
+    > obitag/allsamples.taxonomy.fasta
+    
+##
+
+# export sequences and tax labels to csv (your tax-table)
+
+# export to fasta, -i sequence identifier, -s sequence
+obicsv --auto -i -s \
+    obitag/allsamples.taxonomy.fasta \
+    > obitag/allsamples.taxonomy.csv
+
+##
+
+# export OTU table
+
+obimatrix --transpose=false --ids \
+    obitag/allsamples.taxonomy.fasta \
+    > obitag/allsamples.otu.csv
+
+## 
+
+# export your long format (variant, the sample and nr of reads/occurences)
+
+obimatrix --three-columns \
+    obitag/allsamples.taxonomy.fasta \
+    > obitag/allsamples.long.csv
+
+##############################
+
+# Move to R-studio
+
