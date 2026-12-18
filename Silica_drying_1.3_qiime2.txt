@@ -1,0 +1,43 @@
+######################################################################################################
+# Silica bead drying as a suitable preservation method for animal microbiome- and diet metabarcoding #
+######################################################################################################
+
+# C. Enkvist & E. Videvall, 2026
+
+Script 1.3 Qiime2
+
+# install docker
+# run it on desktop
+# download qiime2
+
+docker pull quay.io/qiime2/qiime2:2026.4
+
+#run qiime, open docker app first then input this in terminal:
+docker run -it --rm -v $(pwd):/data quay.io/qiime2/qiime2:2026.4
+
+# import ASV table
+qiime tools import \
+  --input-path /data/feature-table-v100.biom \
+  --type 'FeatureTable[Frequency]' \
+  --input-format BIOMV100Format \
+  --output-path /data/table.qza
+
+# import sequences
+qiime tools import \
+  --input-path /data/rep-seqs.fasta \
+  --type 'FeatureData[Sequence]' \
+  --output-path /data/rep-seqs.qza
+
+# run qiime to make tree
+
+qiime phylogeny align-to-tree-mafft-fasttree \
+  --i-sequences /data/rep-seqs.qza \
+  --p-parttree \
+  --o-alignment /data/aligned-rep-seqs.qza \
+  --o-masked-alignment /data/masked-aligned-rep-seqs.qza \
+  --o-tree /data/unrooted-tree.qza \
+  --o-rooted-tree /data/rooted-tree.qza
+
+qiime tools export \
+  --input-path /data/rooted-tree.qza \
+  --output-path /data/exported-tree
